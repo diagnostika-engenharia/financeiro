@@ -5255,6 +5255,35 @@ async function _nfseChamarEnvio(n,modo,m){
   if(r.ok&&j.ok&&j.envio){ const g=await _nfseRegistrarEnvio(n,j.envio); if(!g.gravado){ n.raw=Object.assign({},n.raw||{},{envio:j.envio}); _nfseNotasById[n.id]=n; } return Object.assign(j,g); }
   return {ok:false,erro:j.erro||txt||('HTTP '+r.status)};
 }
+// ── Envio AUTOMÁTICO logo após emitir (regra do Rogério, 15/12/2026) ──
+// Lê a nota recém-gravada no histórico, monta o e-mail padrão (_nfseMontarEmail) e envia pelo motor
+// n8n (_nfseChamarEnvio → _nfseRegistrarEnvio). Nunca reenvia nota com raw.envio.modo==='enviado'.
+// Sem e-mail ou falha: devolve {ok:false} e a nota fica "não enviada" (quem chama mostra aviso).
+let NFSE_AUTO_ENVIO_MODO='enviar'; // 'rascunho' só para teste
+async function _nfseEnvioAutomatico(numero,codigo,opts){
+  opts=opts||{};
+  try{
+    let q=sb.from('fin_nfse_emitidas').select('*').eq('ambiente','producao');
+    q=codigo?q.eq('codigo_verificacao',codigo):q.eq('numero_nfse',String(numero));
+    const{data,error}=await q.order('created_at',{ascending:false}).limit(1);
+    if(error) throw error;
+    const n=data&&data[0]; if(!n) return {ok:false,erro:'nota não encontrada no histórico'};
+    _nfseNotasById[n.id]=n;
+    const e=_nfseEnvioDe(n); if(e&&e.modo==='enviado') return {ok:true,ja:true,para:e.para||''};
+    const m=_nfseMontarEmail(n);
+    if(!m.para&&opts.paraFallback) m.para=String(opts.paraFallback).replace(/;/g,',').split(',').map(s=>s.trim()).filter(Boolean).join(', ');
+    if(!m.para) return {ok:false,semEmail:true,erro:'cliente sem e-mail cadastrado'};
+    m.cc=NFSE_EMAIL_CC;
+    const j=await _nfseChamarEnvio(n,opts.modo||NFSE_AUTO_ENVIO_MODO,m);
+    if(!j.ok) return {ok:false,erro:j.erro||'falha no envio'};
+    return {ok:true,para:(j.envio&&j.envio.para)||m.para,modo:j.envio&&j.envio.modo,gravado:j.gravado,aviso:j.aviso,anexo:j.envio&&j.envio.anexo};
+  }catch(err){ return {ok:false,erro:err.message||String(err)}; }
+}
+function _nfseAutoEnvioHtml(a){
+  if(a.ok&&a.ja) return `<br>✉ e-mail já tinha sido enviado (${esc(a.para)})`;
+  if(a.ok) return `<br>✉ ${a.modo==='enviado'?'E-mail ENVIADO automaticamente':'Rascunho criado (teste)'} para <b>${esc(a.para)}</b> (cc ${esc(NFSE_EMAIL_CC)})${a.anexo==='xml'?' · XML anexado (PDF indisponível)':''}${a.gravado===false?' <b style="color:#c0392b">⚠ não registrado no histórico</b>':''}`;
+  return `<br><b style="color:#c0392b">⚠ E-MAIL NÃO ENVIADO: ${esc(a.erro||'')}${a.semEmail?' — cadastre o e-mail do cliente e envie pelo histórico':' — envie pelo histórico (✉ enviar)'}</b>`;
+}
 // ── Envio em lote: lista de clientes, prioridade para quem não recebe pela prefeitura ──
 function _nfseLoteItens(){
   const comp=_nfseCompSel(); const itens=[];
@@ -5558,7 +5587,7 @@ async function emitirNfse(){
   }
   const btn=document.getElementById('nfse-emitir-btn'); btn.disabled=true;
   const statusEl=document.getElementById('nfse-status');
-  let ok=0,fail=0;
+  let ok=0,fail=0; const paraEnviar=[];
   for(const c of sel){
     const st=_nfseEstado[c.id];
     statusEl.textContent=`Emitindo ${c.nome}…`;
@@ -5597,6 +5626,7 @@ async function emitirNfse(){
           st.parcela=+st.parcela+1;
           if(prod&&c.db_id) sb.from('fin_clientes').update({parcelas_emitidas:+st.parcela}).eq('id',c.db_id).then(()=>{});
         }
+        if(prod) paraEnviar.push({c,st,numero:j.numero_nfse,codigo:j.codigo_verificacao||null});
         ok++;
       }else{
         const erro = j.fault || (j.erros&&j.erros.length?j.erros.map(e=>(e.codigo?e.codigo+': ':'')+e.mensagem).join('; '):'') || txt || ('HTTP '+r.status);
@@ -5608,9 +5638,18 @@ async function emitirNfse(){
       fail++;
     }
   }
+  // Envio automático do e-mail de cada nota emitida (produção), uma de cada vez.
+  const naoEnviadas=[]; let enviadas=0;
+  for(const x of paraEnviar){
+    statusEl.textContent=`Enviando e-mail da NFS-e nº ${x.numero} (${x.c.nome})…`;
+    const a=await _nfseEnvioAutomatico(x.numero,x.codigo);
+    if(x.st.resultado) x.st.resultado.msg+=_nfseAutoEnvioHtml(a);
+    if(a.ok) enviadas++; else naoEnviadas.push(`• nº ${x.numero} — ${x.c.nome}: ${a.erro}`);
+  }
   btn.disabled=false;
-  statusEl.textContent=`Concluído: ${ok} emitida(s)${fail?', '+fail+' com erro':''}.`;
+  statusEl.textContent=`Concluído: ${ok} emitida(s)${fail?', '+fail+' com erro':''}${paraEnviar.length?` · ${enviadas} e-mail(s) enviado(s)`+(naoEnviadas.length?`, ${naoEnviadas.length} NÃO enviado(s)`:''):''}.`;
   toast(`${ok} nota(s) emitida(s)${fail?', '+fail+' falha(s)':''}`, fail>0);
+  if(naoEnviadas.length) setTimeout(()=>alert(`⚠ ATENÇÃO: ${naoEnviadas.length} NFS-e emitida(s) mas o e-mail NÃO foi enviado ao cliente:\n\n${naoEnviadas.join('\n')}\n\nElas ficam como "não enviada". Envie pelo Histórico de NFS-e (botão ✉ enviar).`),300);
   if(prod){ loadReceber&&loadReceber(); loadDash&&loadDash(); }
   await Promise.all([_nfseCarregarUltimas(),_nfseCarregarEmitidas()]);
   renderNfse(); loadNfseHist();
@@ -5704,7 +5743,14 @@ async function emitirAvulsa(){
         competencia:comp, valor:valor, iss_retido:iss, descricao:payload.descricao, parcela:null,
         numero_nfse:String(j.numero_nfse), codigo_verificacao:j.codigo_verificacao||null, ambiente:_nfseAmbiente,
         status:prod?'emitida':'teste', conta_receber_id:crId, avulsa:true, servico:servico||'Avulsa', raw:j });
-      res.innerHTML=`<div class="nfse-resultado ok">✓ Nota avulsa nº <b>${esc(j.numero_nfse)}</b>${j.codigo_verificacao?' · cód. <b>'+esc(j.codigo_verificacao)+'</b>':''}${prod?(crId?' (lançada no Contas a Receber)':' (emitida; confira o Contas a Receber)'):' (homologação/teste)'}</div>`;
+      const okHtml=`✓ Nota avulsa nº <b>${esc(j.numero_nfse)}</b>${j.codigo_verificacao?' · cód. <b>'+esc(j.codigo_verificacao)+'</b>':''}${prod?(crId?' (lançada no Contas a Receber)':' (emitida; confira o Contas a Receber)'):' (homologação/teste)'}`;
+      res.innerHTML=`<div class="nfse-resultado ok">${okHtml}${prod?'<br>⏳ Enviando o e-mail da nota ao cliente…':''}</div>`;
+      if(prod){
+        // Envio automático do e-mail (regra do Rogério, 15/12/2026): "Para" = e-mail digitado no formulário.
+        const a=await _nfseEnvioAutomatico(j.numero_nfse,j.codigo_verificacao||null,{paraFallback:email});
+        res.innerHTML=`<div class="nfse-resultado ${a.ok?'ok':'erro'}">${okHtml}${_nfseAutoEnvioHtml(a)}</div>`;
+        if(!a.ok) setTimeout(()=>alert(`⚠ ATENÇÃO: a NFS-e avulsa nº ${j.numero_nfse} (${razao}) foi emitida, mas o e-mail NÃO foi enviado ao cliente:\n\n${a.erro}\n\nEla fica como "não enviada". Envie pelo Histórico de NFS-e (botão ✉ enviar).`),300);
+      }
       if(prod){ loadReceber&&loadReceber(); loadDash&&loadDash(); }
       loadNfseHist();
     }else{
@@ -8913,7 +8959,7 @@ async function pjSalvarCliente(){
    Teto de propagação: o CDN do GitHub Pages ignora query string e segura
    max-age=600, então um deploy pode levar até ~10 min pra chegar em todos.
    APP_BUILD e version.json são carimbados pelo _deploy.sh (deploy SEMPRE por ele). */
-const APP_BUILD='20261119-114808';
+const APP_BUILD='20261215-145039';
 (function(){
   const CHECK_MS=4*60*1000;
   const T0=performance.now();
